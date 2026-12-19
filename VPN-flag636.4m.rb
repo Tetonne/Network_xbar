@@ -602,21 +602,21 @@ module VPNChecker
 
         Open3.popen3(child_env, *resolve_command(cmd_args)) do |stdin, stdout, stderr, wait_thr|
           stdin.close
-          readers = [stdout, stderr].map do |io|
-            thread = Thread.new do
+          # Tampon hors du thread : un `kill` après timeout ne doit pas
+          # jeter la sortie déjà lue (thread.value lève alors ThreadError).
+          captured = [+'', +'']
+          readers = [stdout, stderr].each_with_index.map do |io, index|
+            Thread.new do
               begin
-                # Lecture jusqu'à EOF ; rescue limité aux erreurs de flux du nettoyage,
-                io.read
+                while (chunk = io.read(16_384))
+                  captured[index] << chunk
+                end
               rescue IOError, Errno::EBADF
-                ''
+                # Flux fermé pendant le nettoyage.
               rescue StandardError => e
-                # Log unexpected thread errors for debugging (they would be silent with report_on_exception=false)
                 VPNChecker::Logger.error("CommandExecutor reader thread error: #{e.class} - #{e.message}")
-                ''
               end
             end
-            # Keep default report_on_exception=true so unhandled errors surface in logs
-            thread
           end
 
           # Attendre le processus, pas les lecteurs (les pipes sont drainés
@@ -640,8 +640,8 @@ module VPNChecker
             thread.join(0.1)
           end
 
-          stdout_str = readers[0].value.to_s rescue ''
-          stderr_str = readers[1].value.to_s rescue ''
+          stdout_str = captured[0].to_s
+          stderr_str = captured[1].to_s
         ensure
           close_streams(stdin, stdout, stderr)
         end
@@ -2665,8 +2665,13 @@ module VPNChecker
           read_budget    = [read_timeout.to_f, remaining].min
 
           Timeout.timeout(remaining) do
-            Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == 'https',
-                            open_timeout: connect_budget, read_timeout: read_budget) do |http|
+            http_opts = {
+              use_ssl: true,
+              open_timeout: connect_budget,
+              read_timeout: read_budget,
+              verify_mode: OpenSSL::SSL::VERIFY_PEER
+            }
+            Net::HTTP.start(uri.host, uri.port, http_opts) do |http|
               request = Net::HTTP::Get.new(uri.request_uri)
               request['User-Agent'] = "VPNChecker/#{Config::VERSION}"
               headers.to_h.each do |key, value|
@@ -3934,7 +3939,10 @@ module VPNChecker
           threads << Thread.new { ipv6 = fetch_fastest(VPNChecker::Config::PUBLIC_IPV6_APIS, :v6) }
         end
 
-        threads.each { |t| t.join(VPNChecker::Config::TIMEOUT_FAST) }
+        # fetch_fastest borne déjà chaque famille à TIMEOUT_FAST.
+        # Un join(TIMEOUT_FAST) ici pouvait revenir avant l'affectation
+        # de ipv4/ipv6 et perdre une IP déjà obtenue.
+        threads.each(&:join)
         ipv6 = nil if ipv6 == ipv4
 
         {
@@ -3967,8 +3975,26 @@ module VPNChecker
           end
         end
 
-        threads.each { |t| t.join(VPNChecker::Config::TIMEOUT_FAST) }
+        # Plafond GLOBAL = TIMEOUT_FAST (pas N × join). Les threads encore
+        # vivants sont arrêtés : sinon leurs poignées TLS restent ouvertes
+        # pendant le reste du rafraîchissement.
+        join_bounded(threads, VPNChecker::Config::TIMEOUT_FAST)
         result
+      end
+
+      def join_bounded(threads, seconds)
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds.to_f
+        threads.each do |thread|
+          remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          break if remaining <= 0
+          thread.join(remaining)
+        end
+      ensure
+        threads.each do |thread|
+          next unless thread&.alive?
+          thread.kill
+          thread.join(0.05)
+        end
       end
 
       def sanitize_ip(ip, type)
